@@ -1,6 +1,23 @@
-# editors
-*.swp
-*~
+# Zephyr build outputs
+build/
+build_*/
+build-*/
 
-# build
-/build*/
+# IDE configuration
+.vscode/
+.idea/
+
+# Compiled files
+*.elf
+*.hex
+*.bin
+*.o
+*.map
+
+# Python
+__pycache__/
+*.pyc
+
+# Operating system
+.DS_Store
+Thumbs.db

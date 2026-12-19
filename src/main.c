@@ -1,14 +1,26 @@
-/*
- * Copyright (c) 2012-2014 Wind River Systems, Inc.
- *
- * SPDX-License-Identifier: Apache-2.0
- */
-
-#include <stdio.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
+#include <hal/nrf_ficr.h>
 
 int main(void)
 {
-	printf("Hello World! %s\n", CONFIG_BOARD_TARGET);
+    printk("\n================================\n");
+    printk("  BIKE COMPUTER - REV 1.0\n");
+    printk("  Custom PCB Bring-up\n");
+    printk("================================\n");
 
-	return 0;
+    printk("Device ID: %08X %08X\n",
+           (unsigned int)NRF_FICR->DEVICEID[0],
+           (unsigned int)NRF_FICR->DEVICEID[1]);
+
+    printk("System Online!\n\n");
+
+    while (1) {
+        printk("PCB Alive | Uptime: %lld ms\n",
+               (long long)k_uptime_get());
+
+        k_sleep(K_SECONDS(1));
+    }
+
+    return 0;
 }
