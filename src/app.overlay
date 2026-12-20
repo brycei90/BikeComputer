@@ -1,13 +1,57 @@
 #include <zephyr/dt-bindings/regulator/nrf5x.h>
 #include <zephyr/dt-bindings/i2c/i2c.h>
+#include <zephyr/dt-bindings/pinctrl/nrf-pinctrl.h>
 
 /* Internal LDO */
+
 &reg1 {
     regulator-initial-mode = <NRF5X_REG_MODE_LDO>;
 };
 
-/* I2C sensor bus */
+/* I2C sensors */
+
 &i2c0 {
     status = "okay";
     clock-frequency = <I2C_BITRATE_STANDARD>;
+};
+
+/* GPS UART pin configuration */
+
+&pinctrl {
+
+    gps_uart_default: gps_uart_default {
+        group1 {
+            psels = <NRF_PSEL(UART_TX, 0, 6)>,
+                    <NRF_PSEL(UART_RX, 0, 8)>;
+        };
+    };
+
+    gps_uart_sleep: gps_uart_sleep {
+        group1 {
+            psels = <NRF_PSEL(UART_TX, 0, 6)>,
+                    <NRF_PSEL(UART_RX, 0, 8)>;
+
+            low-power-enable;
+        };
+    };
+};
+
+/* u-blox MAX-M10S */
+
+&uart0 {
+    status = "okay";
+    current-speed = <9600>;
+
+    pinctrl-0 = <&gps_uart_default>;
+    pinctrl-1 = <&gps_uart_sleep>;
+
+    pinctrl-names = "default", "sleep";
+
+    /delete-property/ hw-flow-control;
+};
+
+/* Disable unused UART */
+
+&uart1 {
+    status = "disabled";
 };
