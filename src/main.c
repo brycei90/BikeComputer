@@ -11,6 +11,8 @@
 #include <zephyr/bluetooth/gap.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/sys/atomic.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
 
 /* ==========================================
  * I2C DEVICE ADDRESSES
@@ -34,84 +36,355 @@ static const struct device *const bus =
 #define DISP_PIN  NRF_GPIO_PIN_MAP(0, 25)
 
 /* ==========================================
- * BLUETOOTH LOW ENERGY
+ * BLUETOOTH HEART RATE MONITOR
  * ========================================== */
 
 static atomic_t ble_packets;
-static atomic_t hr_packets;
+static atomic_t heart_rate;
+static atomic_t last_hr_time;
+static atomic_t hr_connected;
+static atomic_t hr_notifications;
+static atomic_t scanning;
+static atomic_t connecting;
+static atomic_t restart_scan;
 
-static atomic_t last_hr_rssi = ATOMIC_INIT(-127);
+static struct bt_conn *hr_conn;
 
-struct scan_result {
-    char name[32];
-    bool heart_rate;
+static struct bt_gatt_discover_params discovery;
+static struct bt_gatt_discover_params ccc_discovery;
+static struct bt_gatt_subscribe_params subscription;
+
+static struct bt_uuid_16 measurement_uuid =
+    BT_UUID_INIT_16(0x2A37);
+
+K_MSGQ_DEFINE(hr_candidates,
+              sizeof(bt_addr_le_t), 1, 4);
+
+/* ==========================================
+ * HEART RATE DECODING
+ * ========================================== */
+
+static int decode_hr(const uint8_t *p,
+                     uint16_t len)
+{
+    if (!p || len < 2) {
+        return 0;
+    }
+
+    /* Sensor contact supported but absent */
+
+    if ((p[0] & 0x06) == 0x04) {
+        return 0;
+    }
+
+    /* 16-bit heart rate measurement */
+
+    if (p[0] & 0x01) {
+
+        if (len < 3) {
+            return 0;
+        }
+
+        return sys_get_le16(p + 1);
+    }
+
+    /* 8-bit heart rate measurement */
+
+    return p[1];
+}
+
+/* ==========================================
+ * GET CURRENT HEART RATE
+ * ========================================== */
+
+static int get_heart_rate(void)
+{
+    if (!atomic_get(&hr_connected)) {
+        return 0;
+    }
+
+    uint32_t age =
+        k_uptime_get_32() -
+        (uint32_t)atomic_get(&last_hr_time);
+
+    /* Discard stale readings */
+
+    if (age > 5000U) {
+        return 0;
+    }
+
+    return atomic_get(&heart_rate);
+}
+
+/* ==========================================
+ * HEART RATE NOTIFICATION CALLBACK
+ * ========================================== */
+
+static uint8_t hr_notify(
+    struct bt_conn *conn,
+    struct bt_gatt_subscribe_params *params,
+    const void *data,
+    uint16_t length)
+{
+    (void)conn;
+    (void)params;
+
+    if (data == NULL) {
+
+        printk("HR notifications stopped\n");
+
+        atomic_set(&heart_rate, 0);
+        atomic_set(&hr_notifications, 0);
+
+        return BT_GATT_ITER_STOP;
+    }
+
+    int bpm = decode_hr(data, length);
+
+    atomic_set(&heart_rate, bpm);
+
+    atomic_set(&last_hr_time,
+               (atomic_val_t)k_uptime_get_32());
+
+    if (bpm > 0) {
+
+        printk("Heart Rate: %d BPM\n", bpm);
+
+    } else {
+
+        printk("HRM waiting for valid reading\n");
+    }
+
+    return BT_GATT_ITER_CONTINUE;
+}
+
+/* ==========================================
+ * SUBSCRIPTION CONFIRMATION
+ * ========================================== */
+
+static void hr_subscribed(
+    struct bt_conn *conn,
+    uint8_t err,
+    struct bt_gatt_subscribe_params *params)
+{
+    (void)conn;
+    (void)params;
+
+    if (err) {
+
+        printk("HR subscription failed: 0x%02X\n",
+               err);
+
+        atomic_set(&hr_notifications, 0);
+
+        return;
+    }
+
+    atomic_set(&hr_notifications, 1);
+
+    printk("Heart rate notifications enabled!\n");
+}
+
+/* ==========================================
+ * HEART RATE CHARACTERISTIC DISCOVERY
+ * ========================================== */
+
+static uint8_t hr_discovered(
+    struct bt_conn *conn,
+    const struct bt_gatt_attr *attr,
+    struct bt_gatt_discover_params *params)
+{
+    (void)params;
+
+    if (!attr) {
+
+        printk("HR measurement characteristic "
+               "not found\n");
+
+        return BT_GATT_ITER_STOP;
+    }
+
+    const struct bt_gatt_chrc *chrc =
+        attr->user_data;
+
+    if (!(chrc->properties & BT_GATT_CHRC_NOTIFY)) {
+
+        printk("Characteristic lacks notifications\n");
+
+        return BT_GATT_ITER_CONTINUE;
+    }
+
+    printk("Heart Rate Measurement discovered!\n");
+
+    printk("Value handle: 0x%04X\n",
+           chrc->value_handle);
+
+    memset(&subscription, 0,
+           sizeof(subscription));
+
+    memset(&ccc_discovery, 0,
+           sizeof(ccc_discovery));
+
+    subscription.notify = hr_notify;
+
+    subscription.subscribe = hr_subscribed;
+
+    subscription.value = BT_GATT_CCC_NOTIFY;
+
+    subscription.value_handle = chrc->value_handle;
+
+    subscription.ccc_handle =
+        BT_GATT_AUTO_DISCOVER_CCC_HANDLE;
+
+    subscription.end_handle =
+        BT_ATT_LAST_ATTRIBUTE_HANDLE;
+
+    subscription.disc_params = &ccc_discovery;
+
+    atomic_set_bit(
+        subscription.flags,
+        BT_GATT_SUBSCRIBE_FLAG_VOLATILE
+    );
+
+    int err = bt_gatt_subscribe(
+        conn,
+        &subscription
+    );
+
+    if (err) {
+
+        printk("Subscribe request failed: %d\n",
+               err);
+
+    } else {
+
+        printk("Subscription requested\n");
+    }
+
+    return BT_GATT_ITER_STOP;
+}
+
+/* ==========================================
+ * BLUETOOTH CONNECTED CALLBACK
+ * ========================================== */
+
+static void hr_on_connected(
+    struct bt_conn *conn,
+    uint8_t err)
+{
+    atomic_set(&connecting, 0);
+
+    if (err) {
+
+        printk("HRM connection failed: 0x%02X\n",
+               err);
+
+        if (hr_conn) {
+
+            bt_conn_unref(hr_conn);
+            hr_conn = NULL;
+        }
+
+        atomic_set(&restart_scan, 1);
+
+        return;
+    }
+
+    atomic_set(&hr_connected, 1);
+
+    printk("\n============================\n");
+    printk("  HRM 600 CONNECTED!\n");
+    printk("============================\n");
+
+    /* Discover Heart Rate Measurement UUID */
+
+    memset(&discovery, 0, sizeof(discovery));
+
+    discovery.uuid = &measurement_uuid.uuid;
+
+    discovery.func = hr_discovered;
+
+    discovery.start_handle =
+        BT_ATT_FIRST_ATTRIBUTE_HANDLE;
+
+    discovery.end_handle =
+        BT_ATT_LAST_ATTRIBUTE_HANDLE;
+
+    discovery.type =
+        BT_GATT_DISCOVER_CHARACTERISTIC;
+
+    int rc = bt_gatt_discover(conn, &discovery);
+
+    if (rc) {
+
+        printk("GATT discovery failed: %d\n",
+               rc);
+    }
+}
+
+/* ==========================================
+ * BLUETOOTH DISCONNECTED CALLBACK
+ * ========================================== */
+
+static void hr_on_disconnected(
+    struct bt_conn *conn,
+    uint8_t reason)
+{
+    printk("HRM disconnected: 0x%02X\n",
+           reason);
+
+    atomic_set(&hr_connected, 0);
+    atomic_set(&connecting, 0);
+    atomic_set(&heart_rate, 0);
+    atomic_set(&hr_notifications, 0);
+
+    if (hr_conn == conn) {
+
+        bt_conn_unref(hr_conn);
+
+        hr_conn = NULL;
+    }
+
+    atomic_set(&restart_scan, 1);
+}
+
+BT_CONN_CB_DEFINE(hr_callbacks) = {
+    .connected = hr_on_connected,
+    .disconnected = hr_on_disconnected,
 };
 
 /* ==========================================
- * PARSE BLUETOOTH ADVERTISEMENTS
+ * IDENTIFY GARMIN HRM 600
  * ========================================== */
 
-static bool ble_parse(struct bt_data *data,
-                      void *user_data)
+static bool hr_parse_name(struct bt_data *data,
+                          void *user_data)
 {
-    struct scan_result *result = user_data;
+    bool *found = user_data;
 
-    switch (data->type) {
+    if (data->type == BT_DATA_NAME_COMPLETE ||
+        data->type == BT_DATA_NAME_SHORTENED) {
 
-    case BT_DATA_NAME_SHORTENED:
-    case BT_DATA_NAME_COMPLETE:
-    {
-        size_t len = data->data_len;
+        char name[40] = {0};
 
-        if (len >= sizeof(result->name)) {
-            len = sizeof(result->name) - 1;
+        size_t len = MIN(data->data_len,
+                         sizeof(name) - 1);
+
+        memcpy(name, data->data, len);
+
+        printk("BLE DEVICE: %s\n", name);
+
+        if (strstr(name, "HRM") != NULL) {
+            *found = true;
+            return false;
         }
-
-        memcpy(result->name, data->data, len);
-
-        result->name[len] = '\0';
-
-        break;
-    }
-
-    case BT_DATA_UUID16_SOME:
-    case BT_DATA_UUID16_ALL:
-
-        for (size_t i = 0;
-             i + 1 < data->data_len;
-             i += 2) {
-
-            uint16_t uuid =
-                sys_get_le16(&data->data[i]);
-
-            /* Heart Rate Service */
-
-            if (uuid == 0x180D) {
-                result->heart_rate = true;
-            }
-        }
-
-        break;
-
-    case BT_DATA_SVC_DATA16:
-
-        if (data->data_len >= 2 &&
-            sys_get_le16(data->data) == 0x180D) {
-
-            result->heart_rate = true;
-        }
-
-        break;
-
-    default:
-        break;
     }
 
     return true;
 }
 
 /* ==========================================
- * BLUETOOTH DEVICE DISCOVERY
+ * DEVICE DISCOVERY CALLBACK
  * ========================================== */
 
 static void ble_device_found(
@@ -120,51 +393,64 @@ static void ble_device_found(
     uint8_t type,
     struct net_buf_simple *ad)
 {
-    (void)addr;
     (void)type;
-
-    struct scan_result result = {0};
 
     atomic_inc(&ble_packets);
 
-    bt_data_parse(ad, ble_parse, &result);
+    if (atomic_get(&hr_connected) ||
+        atomic_get(&connecting)) {
 
-    /* Heart rate sensor detected */
-
-    if (result.heart_rate) {
-
-        atomic_set(&last_hr_rssi, rssi);
-
-        if (atomic_inc(&hr_packets) == 0) {
-
-            printk("\n========================\n");
-            printk("HEART RATE SENSOR FOUND!\n");
-            printk("Name: %s\n",
-                   result.name[0] ?
-                   result.name : "Unnamed");
-
-            printk("RSSI: %d dBm\n", rssi);
-            printk("========================\n");
-        }
+        return;
     }
 
-    /* Print a limited sample of named devices */
+    bool found = false;
 
-    if (result.name[0] != '\0') {
+    bt_data_parse(ad, hr_parse_name, &found);
 
-        static int64_t last_print;
-
-        int64_t now = k_uptime_get();
-
-        if (now - last_print >= 500) {
-
-            printk("BLE: %s | %d dBm\n",
-                   result.name,
-                   rssi);
-
-            last_print = now;
-        }
+    if (!found) {
+        return;
     }
+
+    /* Limit initial test to nearby sensors */
+
+    if (rssi < -75) {
+        return;
+    }
+
+    if (k_msgq_put(&hr_candidates,
+                   addr,
+                   K_NO_WAIT) == 0) {
+
+        printk("HRM 600 found! RSSI: %d dBm\n",
+               rssi);
+    }
+}
+
+/* ==========================================
+ * START BLUETOOTH SCANNING
+ * ========================================== */
+
+static int hr_start_scan(void)
+{
+    k_msgq_purge(&hr_candidates);
+
+    int err = bt_le_scan_start(
+        BT_LE_SCAN_ACTIVE,
+        ble_device_found
+    );
+
+    if (err && err != -EALREADY) {
+
+        printk("BLE scan failed: %d\n", err);
+
+        return err;
+    }
+
+    atomic_set(&scanning, 1);
+
+    printk("Searching for Garmin HRM 600...\n");
+
+    return 0;
 }
 
 /* ==========================================
@@ -173,11 +459,9 @@ static void ble_device_found(
 
 static int ble_init(void)
 {
-    int err;
+    printk("Initializing Bluetooth...\n");
 
-    printk("\nInitializing Bluetooth...\n");
-
-    err = bt_enable(NULL);
+    int err = bt_enable(NULL);
 
     if (err) {
 
@@ -189,46 +473,103 @@ static int ble_init(void)
 
     printk("Bluetooth initialized!\n");
 
-    err = bt_le_scan_start(
-        BT_LE_SCAN_ACTIVE,
-        ble_device_found
-    );
-
-    if (err) {
-
-        printk("Bluetooth scan failed: %d\n",
-               err);
-
-        return err;
-    }
-
-    printk("Bluetooth scanning started!\n");
-
-    return 0;
+    return hr_start_scan();
 }
 
 /* ==========================================
- * BLUETOOTH STATUS
+ * CONNECTION MANAGEMENT
  * ========================================== */
 
 static void ble_status(void)
 {
+    bt_addr_le_t target;
+
+    /* Restart scanning after disconnection */
+
+    if (atomic_get(&restart_scan)) {
+
+        if (hr_start_scan() == 0) {
+
+            atomic_set(&restart_scan, 0);
+        }
+
+        return;
+    }
+
+    /* Process discovered HRM */
+
+    if (!atomic_get(&hr_connected) &&
+        !atomic_get(&connecting) &&
+        atomic_get(&scanning) &&
+        k_msgq_get(&hr_candidates,
+                   &target,
+                   K_NO_WAIT) == 0) {
+
+        atomic_set(&connecting, 1);
+
+        int err = bt_le_scan_stop();
+
+        if (err) {
+
+            printk("Scan stop error: %d\n", err);
+
+            atomic_set(&connecting, 0);
+
+            return;
+        }
+
+        atomic_set(&scanning, 0);
+
+        printk("Connecting to HRM 600...\n");
+
+        err = bt_conn_le_create(
+            &target,
+            BT_CONN_LE_CREATE_CONN,
+            BT_LE_CONN_PARAM_DEFAULT,
+            &hr_conn
+        );
+
+        if (err) {
+
+            printk("Connection request "
+                   "failed: %d\n", err);
+
+            atomic_set(&connecting, 0);
+            atomic_set(&restart_scan, 1);
+        }
+    }
+
     printk("\n--- Bluetooth Diagnostics ---\n");
 
     printk("BLE packets: %d\n",
            (int)atomic_get(&ble_packets));
 
-    printk("HR packets: %d\n",
-           (int)atomic_get(&hr_packets));
+    if (atomic_get(&hr_connected)) {
 
-    if (atomic_get(&hr_packets) > 0) {
+        printk("HRM 600: CONNECTED\n");
 
-        printk("Last HR RSSI: %d dBm\n",
-               (int)atomic_get(&last_hr_rssi));
+        int bpm = get_heart_rate();
+
+        if (bpm > 0) {
+
+            printk("Live HR: %d BPM\n", bpm);
+
+        } else if (atomic_get(&hr_notifications)) {
+
+            printk("Awaiting valid HR measurement\n");
+
+        } else {
+
+            printk("Awaiting subscription\n");
+        }
+
+    } else if (atomic_get(&connecting)) {
+
+        printk("HRM 600: CONNECTING\n");
 
     } else {
 
-        printk("Searching for HR sensor...\n");
+        printk("HRM 600: SCANNING\n");
     }
 }
 
@@ -807,7 +1148,7 @@ static uint8_t prev[128][16];
  * ========================================== */
 
 static const char chars[] =
-    "0123456789GPSKMH ALTEC-./%:NYF";
+    "0123456789GPSKMH ALTEC-./%:NYFB";
 
 static const uint8_t font[][5] = {
 
@@ -848,7 +1189,8 @@ static const uint8_t font[][5] = {
     {0, 54, 54, 0, 0},          // :
 	{127, 4, 8, 16, 127},       // N
 	{3, 4, 120, 4, 3},          // Y
-	{127, 9, 9, 9, 1}           // F
+	{127, 9, 9, 9, 1},          // F
+	{127, 73, 73, 73, 54}       // B
 };
 
 /* ==========================================
@@ -1040,12 +1382,25 @@ static void draw(unsigned int seconds,
     /* Altitude and temperature headings */
 
     label(31, 90, 1, "ALT M");
-    label(96, 90, 1, "TEMP C");
+    label(96, 90, 1, "BPM");
 
     /* Live measurements */
 
     label(31, 105, 2, alt);
-    label(96, 105, 2, temp);
+    /* Live heart rate */
+
+	int bpm = get_heart_rate();
+
+	if (bpm > 0) {
+
+		snprintk(str, sizeof(str), "%d", bpm);
+
+		label(96, 105, 2, str);
+
+	} else {
+
+		label(96, 105, 2, "--");
+	}
 }
 
 /* ==========================================
@@ -1680,7 +2035,7 @@ static void live(int bmp_status)
 int main(void)
 {
     printk("\n================================\n");
-    printk("  BIKE COMPUTER v0.6.0\n");
+    printk("  BIKE COMPUTER v0.7.0\n");
     printk("  Bluetooth Integration\n");
     printk("================================\n");
 
