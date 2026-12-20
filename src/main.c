@@ -7,6 +7,10 @@
 #include <zephyr/drivers/uart.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/gap.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/sys/atomic.h>
 
 /* ==========================================
  * I2C DEVICE ADDRESSES
@@ -28,6 +32,205 @@ static const struct device *const bus =
 #define CS_PIN    NRF_GPIO_PIN_MAP(0, 15)
 #define COM_PIN   NRF_GPIO_PIN_MAP(1, 8)
 #define DISP_PIN  NRF_GPIO_PIN_MAP(0, 25)
+
+/* ==========================================
+ * BLUETOOTH LOW ENERGY
+ * ========================================== */
+
+static atomic_t ble_packets;
+static atomic_t hr_packets;
+
+static atomic_t last_hr_rssi = ATOMIC_INIT(-127);
+
+struct scan_result {
+    char name[32];
+    bool heart_rate;
+};
+
+/* ==========================================
+ * PARSE BLUETOOTH ADVERTISEMENTS
+ * ========================================== */
+
+static bool ble_parse(struct bt_data *data,
+                      void *user_data)
+{
+    struct scan_result *result = user_data;
+
+    switch (data->type) {
+
+    case BT_DATA_NAME_SHORTENED:
+    case BT_DATA_NAME_COMPLETE:
+    {
+        size_t len = data->data_len;
+
+        if (len >= sizeof(result->name)) {
+            len = sizeof(result->name) - 1;
+        }
+
+        memcpy(result->name, data->data, len);
+
+        result->name[len] = '\0';
+
+        break;
+    }
+
+    case BT_DATA_UUID16_SOME:
+    case BT_DATA_UUID16_ALL:
+
+        for (size_t i = 0;
+             i + 1 < data->data_len;
+             i += 2) {
+
+            uint16_t uuid =
+                sys_get_le16(&data->data[i]);
+
+            /* Heart Rate Service */
+
+            if (uuid == 0x180D) {
+                result->heart_rate = true;
+            }
+        }
+
+        break;
+
+    case BT_DATA_SVC_DATA16:
+
+        if (data->data_len >= 2 &&
+            sys_get_le16(data->data) == 0x180D) {
+
+            result->heart_rate = true;
+        }
+
+        break;
+
+    default:
+        break;
+    }
+
+    return true;
+}
+
+/* ==========================================
+ * BLUETOOTH DEVICE DISCOVERY
+ * ========================================== */
+
+static void ble_device_found(
+    const bt_addr_le_t *addr,
+    int8_t rssi,
+    uint8_t type,
+    struct net_buf_simple *ad)
+{
+    (void)addr;
+    (void)type;
+
+    struct scan_result result = {0};
+
+    atomic_inc(&ble_packets);
+
+    bt_data_parse(ad, ble_parse, &result);
+
+    /* Heart rate sensor detected */
+
+    if (result.heart_rate) {
+
+        atomic_set(&last_hr_rssi, rssi);
+
+        if (atomic_inc(&hr_packets) == 0) {
+
+            printk("\n========================\n");
+            printk("HEART RATE SENSOR FOUND!\n");
+            printk("Name: %s\n",
+                   result.name[0] ?
+                   result.name : "Unnamed");
+
+            printk("RSSI: %d dBm\n", rssi);
+            printk("========================\n");
+        }
+    }
+
+    /* Print a limited sample of named devices */
+
+    if (result.name[0] != '\0') {
+
+        static int64_t last_print;
+
+        int64_t now = k_uptime_get();
+
+        if (now - last_print >= 500) {
+
+            printk("BLE: %s | %d dBm\n",
+                   result.name,
+                   rssi);
+
+            last_print = now;
+        }
+    }
+}
+
+/* ==========================================
+ * BLUETOOTH INITIALIZATION
+ * ========================================== */
+
+static int ble_init(void)
+{
+    int err;
+
+    printk("\nInitializing Bluetooth...\n");
+
+    err = bt_enable(NULL);
+
+    if (err) {
+
+        printk("Bluetooth initialization "
+               "failed: %d\n", err);
+
+        return err;
+    }
+
+    printk("Bluetooth initialized!\n");
+
+    err = bt_le_scan_start(
+        BT_LE_SCAN_ACTIVE,
+        ble_device_found
+    );
+
+    if (err) {
+
+        printk("Bluetooth scan failed: %d\n",
+               err);
+
+        return err;
+    }
+
+    printk("Bluetooth scanning started!\n");
+
+    return 0;
+}
+
+/* ==========================================
+ * BLUETOOTH STATUS
+ * ========================================== */
+
+static void ble_status(void)
+{
+    printk("\n--- Bluetooth Diagnostics ---\n");
+
+    printk("BLE packets: %d\n",
+           (int)atomic_get(&ble_packets));
+
+    printk("HR packets: %d\n",
+           (int)atomic_get(&hr_packets));
+
+    if (atomic_get(&hr_packets) > 0) {
+
+        printk("Last HR RSSI: %d dBm\n",
+               (int)atomic_get(&last_hr_rssi));
+
+    } else {
+
+        printk("Searching for HR sensor...\n");
+    }
+}
 
 	/* ==========================================
  * GPS CONFIGURATION
@@ -1477,8 +1680,8 @@ static void live(int bmp_status)
 int main(void)
 {
     printk("\n================================\n");
-    printk("  BIKE COMPUTER v0.5.0\n");
-    printk("  Hardware Diagnostics\n");
+    printk("  BIKE COMPUTER v0.6.0\n");
+    printk("  Bluetooth Integration\n");
     printk("================================\n");
 
     if (!device_is_ready(bus)) {
@@ -1503,11 +1706,15 @@ int main(void)
     int a = setup(BMA);
     int p = setup(BMP);
 
-    /* Display */
+    /* LCD */
 
     lcd_init();
 
     k_msleep(500);
+
+    /* Bluetooth */
+
+    int bluetooth_status = ble_init();
 
     while (1) {
 
@@ -1534,9 +1741,23 @@ int main(void)
         printk("Flash ID: 0x%06X\n",
                (unsigned int)flash_id);
 
+        /* Bluetooth diagnostics */
+
+        if (bluetooth_status == 0) {
+
+            ble_status();
+
+        } else {
+
+            printk("Bluetooth error: %d\n",
+                   bluetooth_status);
+        }
+
+        /* Update display */
+
         live(p);
 
-        /* Poll buttons every 10 ms */
+        /* Button polling */
 
         for (int i = 0; i < 100; i++) {
 
@@ -1550,5 +1771,4 @@ int main(void)
 
     return 0;
 }
-
 /* ========== END OF FILE ========== */
