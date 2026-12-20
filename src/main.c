@@ -590,7 +590,7 @@ static char gps_buffer[GPS_LINE_SIZE];
 static int gps_index = 0;
 
 static int speed10 = -1;
-static int sats = -1;
+static int sats = -1, good_fix;
 
 static int64_t rmc_time = -10000;
 static int64_t gga_time = -10000;
@@ -942,6 +942,41 @@ static void parse_gps(char *line, int64_t now)
     else if (!strcmp(f[0] + 3, "GGA")) {
 
         gga_time = now;
+
+        good_fix = 0;
+
+        if (end && atoi(f[6]) > 0) {
+
+            char *hd = end + 1;
+            char *q = strchr(hd, ',');
+
+            if (q) {
+
+                *q = 0;
+
+                int n = 0;
+                int k = 0;
+
+                while (hd[k] >= '0' &&
+                       hd[k] <= '9' &&
+                       k < 3) {
+
+                    n = n*10 + hd[k++] - '0';
+                }
+
+                if (k && (!hd[k] || hd[k] == '.')) {
+
+                    int d = hd[k] == '.'
+                        ? hd[k+1] - '0' : 0;
+
+                    good_fix =
+                        d >= 0 &&
+                        d <= 9 &&
+                        n*10+d > 0 &&
+                        n*10+d <= 25;
+                }
+            }
+        }
 
         sats = -1;
 
@@ -1657,42 +1692,413 @@ static const char *const titles[] = {
     "MAP"
 };
 
-static void navigate(int key)
+
+/* ==========================================
+ * RIDE ENGINE
+ * ========================================== */
+
+enum {
+    READY,
+    RIDING,
+    PAUSED,
+    FINISHED
+};
+
+static struct {
+
+    int state;
+
+    int peak;
+    int hrmax;
+    int samples;
+    int total;
+
+    int64_t start;
+    int64_t active;
+    int64_t since;
+    int64_t stop;
+    int64_t last;
+    int64_t units;
+
+} ride;
+
+static int stats;
+static int confirm_clear;
+
+/* ==========================================
+ * ACTIVE RIDE TIME
+ * ========================================== */
+
+static int64_t active_ms(int64_t now)
 {
-    int d = (key == 0 || key == 2) ? -1 : 1;
+    return ride.active +
+        (ride.state == RIDING ?
+         now - ride.since : 0);
+}
 
-    if (menu) {
+/* ==========================================
+ * RECORD RIDE DATA
+ * ========================================== */
 
-        if (key == 5) {
+static void sample_ride(void)
+{
+    if (ride.state != RIDING) {
+        return;
+    }
 
-            menu = 0;
+    int64_t now = k_uptime_get();
 
-        } else if (key == 4) {
+    /* Heart rate */
 
-            page = pick;
-            menu = 0;
+    int hr = get_heart_rate();
 
-        } else {
+    if (hr > 0) {
 
-            pick = CLAMP(pick + d, 0, 6);
-        }
+        ride.samples++;
 
-    } else if (key == 4) {
+        ride.total += hr;
 
-        menu = 1;
-        pick = page;
-        bar = 15 * pick;
+        ride.hrmax = MAX(ride.hrmax, hr);
+    }
 
-    } else if (key == 5) {
+    /* GPS quality checks */
 
-        page = 0;
+    if (!good_fix ||
+        sats < 5 ||
+        speed10 < 30 ||
+        speed10 > 1200 ||
+        now - rmc_time > 1800 ||
+        now - gga_time > 1800) {
 
-    } else {
+        ride.last = 0;
 
-        page = (page + d + 7) % 7;
+        return;
+    }
+
+    /* Integrate GPS speed */
+
+    int64_t dt = rmc_time - ride.last;
+
+    if (ride.last &&
+        dt > 0 &&
+        dt <= 2200) {
+
+        ride.units += (int64_t)speed10 * dt;
+
+        ride.peak = MAX(ride.peak, speed10);
+    }
+
+    if (rmc_time >= ride.since) {
+
+        ride.last = rmc_time;
     }
 }
 
+/* ==========================================
+ * DYNAMIC MENU
+ * ========================================== */
+
+static const char *entry(int i)
+{
+    if (confirm_clear) {
+
+        return i ? "DISCARD" : "CANCEL";
+    }
+
+    if (!i) {
+
+        const char *a[] = {
+            "START RIDE",
+            "PAUSE",
+            "RESUME",
+            "SUMMARY"
+        };
+
+        return a[ride.state];
+    }
+
+    if (i == 1 &&
+        (ride.state == RIDING ||
+         ride.state == PAUSED)) {
+
+        return "FINISH";
+    }
+
+    if (i == 1 &&
+        ride.state == FINISHED) {
+
+        return "DISCARD";
+    }
+
+    if (i == 2 &&
+        ride.state != READY) {
+
+        return "RIDE STATS";
+    }
+
+    return titles[i];
+}
+
+/* ==========================================
+ * BUTTON NAVIGATION
+ * ========================================== */
+
+static void navigate(int key)
+{
+    int64_t now = k_uptime_get();
+
+    int d = (key == 0 || key == 2)
+        ? -1 : 1;
+
+    if (!menu) {
+
+        if (key == 4) {
+
+            menu = 1;
+
+            pick = bar = 0;
+
+        } else if (key == 5) {
+
+            stats = 0;
+
+            page = 0;
+
+        } else {
+
+            stats = 0;
+
+            page = (page + d + 7) % 7;
+        }
+
+        return;
+    }
+
+    /* BACK */
+
+    if (key == 5) {
+
+        confirm_clear = menu = 0;
+
+        return;
+    }
+
+    /* Move highlight */
+
+    if (key != 4) {
+
+        pick = CLAMP(
+            pick + d,
+            0,
+            confirm_clear ? 1 : 6
+        );
+
+        return;
+    }
+
+    menu = 0;
+
+    /* Confirm discard */
+
+    if (confirm_clear) {
+
+        confirm_clear = 0;
+
+        if (pick == 1) {
+
+            memset(&ride, 0, sizeof(ride));
+
+            stats = page = 0;
+
+            printk("Ride discarded\n");
+        }
+
+        return;
+    }
+
+    /* Request discard */
+
+    if (pick == 1 &&
+        ride.state == FINISHED) {
+
+        confirm_clear = menu = 1;
+
+        pick = bar = 0;
+
+        return;
+    }
+
+    stats = 0;
+
+    /* Ride controls */
+
+    if (pick == 0 ||
+        (pick == 1 &&
+         ride.state != READY)) {
+
+        page = 0;
+
+        if (ride.state == RIDING) {
+
+            ride.active = active_ms(now);
+        }
+
+        ride.last = 0;
+
+        /* Finish ride */
+
+        if (pick == 1 ||
+            ride.state == FINISHED) {
+
+            if (ride.state != FINISHED) {
+
+                ride.stop = now;
+            }
+
+            ride.state = FINISHED;
+
+            stats = 1;
+
+            printk("Ride finished\n");
+
+        } else if (ride.state == RIDING) {
+
+            /* Pause */
+
+            ride.state = PAUSED;
+
+            stats = 1;
+
+            printk("Ride paused\n");
+
+        } else {
+
+            /* Start or resume */
+
+            if (ride.state == READY) {
+
+                ride.start = now;
+
+                printk("Ride started\n");
+
+            } else {
+
+                printk("Ride resumed\n");
+            }
+
+            ride.since = now;
+
+            ride.state = RIDING;
+        }
+
+    } else if (pick == 2 &&
+               ride.state != READY) {
+
+        stats = 1;
+
+    } else {
+
+        page = pick;
+    }
+}
+
+/* ==========================================
+ * RIDE STATISTICS SCREEN
+ * ========================================== */
+
+static void show_stats(void)
+{
+    char b[32];
+
+    int64_t now = k_uptime_get();
+
+    int64_t ms = active_ms(now);
+
+    int sec = ms / 1000;
+
+    int elapsed =
+        ((ride.state == FINISHED
+        ? ride.stop : now) - ride.start) / 1000;
+
+    int km100 = ride.units / 360000;
+
+    int avg = ms ? ride.units / ms : 0;
+
+    int hr = ride.samples
+        ? ride.total / ride.samples : 0;
+
+    /* Header */
+
+    label(64, 3, 2,
+        ride.state == FINISHED ? "SUMMARY" :
+        ride.state == PAUSED ? "PAUSED" :
+        "RIDING");
+
+    rect(0, 21, 128, 1);
+
+    /* Distance */
+
+    snprintk(b, sizeof(b),
+             "%d.%02d KM",
+             km100/100,
+             km100%100);
+
+    label(64, 27, 2, b);
+
+    /* Active ride time */
+
+    snprintk(b, sizeof(b),
+             "RIDE %02d:%02d:%02d",
+             sec/3600,
+             sec/60%60,
+             sec%60);
+
+    label(64, 50, 1, b);
+
+    /* Total elapsed time */
+
+    snprintk(b, sizeof(b),
+             "TOTAL %02d:%02d:%02d",
+             elapsed/3600,
+             elapsed/60%60,
+             elapsed%60);
+
+    label(64, 64, 1, b);
+
+    /* Average speed */
+
+    snprintk(b, sizeof(b),
+             "AVG %d.%d KM/H",
+             avg/10,
+             avg%10);
+
+    label(64, 78, 1, b);
+
+    /* Maximum speed */
+
+    snprintk(b, sizeof(b),
+             "PEAK %d.%d KM/H",
+             ride.peak/10,
+             ride.peak%10);
+
+    label(64, 92, 1, b);
+
+    /* Heart rate statistics */
+
+    if (hr) {
+
+        snprintk(b, sizeof(b),
+                 "BPM AVG %d PEAK %d",
+                 hr,
+                 ride.hrmax);
+
+    } else {
+
+        strcpy(b, "BPM --");
+    }
+
+    label(64, 108, 1, b);
+}
 
 static unsigned int seen = 0;
 
@@ -2006,16 +2412,16 @@ static void render_ui(void)
         clock_text(s);
         label(24, 5, 1, s);
 
-        label(94, 5, 1, "SELECT");
+        label(94,5,1,confirm_clear?"CLEAR":"SELECT");
 
         rect(0, 16, 128, 1);
 
         /* Menu entries */
 
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < (confirm_clear?2:7); i++) {
 
             label(64, 23 + 15*i,
-                  1, titles[i]);
+                  1, entry(i));
         }
 
         /* Animated selection bar */
@@ -2042,6 +2448,10 @@ static void render_ui(void)
                 fb[b][a/8] ^= 1U << (a%8);
             }
         }
+
+    } else if (stats) {
+
+        show_stats();
 
     } else if (page == 0) {
 
@@ -2272,7 +2682,7 @@ static void live(int bmp_status)
 int main(void)
 {
     printk("\n================================\n");
-    printk("  BIKE COMPUTER v0.8.0\n");
+    printk("  BIKE COMPUTER v0.9.0\n");
     printk("  Interactive Dashboard\n");
     printk("================================\n");
 
@@ -2346,6 +2756,8 @@ int main(void)
         }
 
         /* Update display */
+
+        sample_ride();
 
         live(p);
 
