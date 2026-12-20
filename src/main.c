@@ -1,3 +1,4 @@
+#include <zephyr/sys/util.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/sys/byteorder.h>
@@ -372,7 +373,7 @@ static bool hr_parse_name(struct bt_data *data,
 
         memcpy(name, data->data, len);
 
-        printk("BLE DEVICE: %s\n", name);
+        
 
         if (strstr(name, "HRM") != NULL) {
             *found = true;
@@ -808,6 +809,50 @@ static void gsv(char *line, int64_t now)
  * NMEA MESSAGE PARSER
  * ========================================== */
 
+static int64_t sync_ms = -1;
+static int local_sec;
+
+static void set_clock(const char *v, int64_t now)
+{
+    for (int i = 0; i < 6; i++) {
+        if (v[i] < '0' || v[i] > '9') {
+            return;
+        }
+    }
+
+    if (v[6] && v[6] != '.') {
+        return;
+    }
+
+    int h = (v[0]-48)*10 + v[1]-48;
+    int m = (v[2]-48)*10 + v[3]-48;
+    int t = (v[4]-48)*10 + v[5]-48;
+
+    if (h > 23 || m > 59 || t > 59) {
+        return;
+    }
+
+    /* Alberta UTC-6 */
+
+    local_sec = ((h + 18) % 24)*3600 + m*60 + t;
+
+    sync_ms = now;
+}
+
+static void clock_text(char *out)
+{
+    if (sync_ms < 0) {
+        strcpy(out, "--:--");
+        return;
+    }
+
+    int t = (local_sec +
+        (k_uptime_get() - sync_ms)/1000) % 86400;
+
+    snprintk(out, 6, "%02d:%02d",
+             t/3600, t/60%60);
+}
+
 static void parse_gps(char *line, int64_t now)
 {
     char *star = strchr(line, '*');
@@ -883,6 +928,7 @@ static void parse_gps(char *line, int64_t now)
 
         if (!strcmp(f[2], "A")) {
 
+            set_clock(f[1],now);
             speed10 = knots10(f[7]);
 
         } else {
@@ -1046,12 +1092,21 @@ static int axis_mg(const uint8_t *p)
     return x * 1000 / 1024;
 }
 
+static int xyz[3], accel_ok;
 static void acceleration(void)
 {
     uint8_t b[6];
 
     int rc = i2c_burst_read(bus, BMA, 0x04,
                             b, sizeof(b));
+
+    accel_ok = !rc;
+
+    if (!rc) {
+        for (int i = 0; i < 3; i++) {
+            xyz[i] = axis_mg(b + 2*i);
+        }
+    }
 
     if (rc) {
         printk("BMA400 read error %d\n", rc);
@@ -1148,7 +1203,7 @@ static uint8_t prev[128][16];
  * ========================================== */
 
 static const char chars[] =
-    "0123456789GPSKMH ALTEC-./%:NYFB";
+    "0123456789GPSKMH ALTEC-./%:NYFBDIORUV";
 
 static const uint8_t font[][5] = {
 
@@ -1190,7 +1245,13 @@ static const uint8_t font[][5] = {
 	{127, 4, 8, 16, 127},       // N
 	{3, 4, 120, 4, 3},          // Y
 	{127, 9, 9, 9, 1},          // F
-	{127, 73, 73, 73, 54}       // B
+	{127,73,73,73,54},
+    {127,65,65,34,28},  // D
+    {0,65,127,65,0},    // I
+    {62,65,65,65,62},   // O
+    {127,9,25,41,70},   // R
+    {63,64,64,64,63},   // U
+    {31,32,64,32,31}    // V
 };
 
 /* ==========================================
@@ -1288,13 +1349,8 @@ static void draw(unsigned int seconds,
 		label(21, 5, 1, "GPS --");
 	}
 
-    /* Uptime */
-
-    snprintk(str, sizeof(str),
-             "%02u:%02u",
-             (seconds / 60) % 100,
-             seconds % 60);
-
+    (void)seconds;
+    clock_text(str);
     label(63, 5, 1, str);
 
     /* Battery percentage */
@@ -1585,7 +1641,58 @@ static const char *const names[] = {
     "BACK"
 };
 
+
 static int page = 0;
+static int menu = 0;
+static int pick = 0;
+static int bar = 0;
+
+static const char *const titles[] = {
+    "RIDE",
+    "GPS",
+    "TEST",
+    "HEART",
+    "SENSORS",
+    "BATTERY",
+    "MAP"
+};
+
+static void navigate(int key)
+{
+    int d = (key == 0 || key == 2) ? -1 : 1;
+
+    if (menu) {
+
+        if (key == 5) {
+
+            menu = 0;
+
+        } else if (key == 4) {
+
+            page = pick;
+            menu = 0;
+
+        } else {
+
+            pick = CLAMP(pick + d, 0, 6);
+        }
+
+    } else if (key == 4) {
+
+        menu = 1;
+        pick = page;
+        bar = 15 * pick;
+
+    } else if (key == 5) {
+
+        page = 0;
+
+    } else {
+
+        page = (page + d + 7) % 7;
+    }
+}
+
 
 static unsigned int seen = 0;
 
@@ -1754,34 +1861,7 @@ static int buttons(void)
         printk("Button: %s | Mask: %02X/3F\n",
                names[i], seen);
 
-        /* BACK */
-
-        if (i == 5) {
-
-            page = 0;
-        }
-
-        /* SELECT */
-
-        else if (i == 4) {
-
-            page = 1;
-        }
-
-        /* UP or LEFT */
-
-        else if (i == 0 || i == 2) {
-
-            page = (page + 2) % 3;
-        }
-
-        /* DOWN or RIGHT */
-
-        else {
-
-            page = (page + 1) % 3;
-        }
-
+        navigate(i);
         changed = 1;
     }
 
@@ -1906,6 +1986,171 @@ static void bench_page(void)
  * READ AND DISPLAY LIVE SENSOR DATA
  * ========================================== */
 
+
+static char ui_alt[12];
+static char ui_temp[12];
+
+static int ui_pct;
+static int ui_mv;
+
+static void render_ui(void)
+{
+    char s[24];
+
+    memset(fb, 0xFF, sizeof(fb));
+
+    if (menu) {
+
+        /* Menu header */
+
+        clock_text(s);
+        label(24, 5, 1, s);
+
+        label(94, 5, 1, "SELECT");
+
+        rect(0, 16, 128, 1);
+
+        /* Menu entries */
+
+        for (int i = 0; i < 7; i++) {
+
+            label(64, 23 + 15*i,
+                  1, titles[i]);
+        }
+
+        /* Animated selection bar */
+
+        bar += CLAMP(15*pick - bar, -5, 5);
+
+        /* Invert selected pixels */
+
+        for (int y = 20 + bar;
+             y < 34 + bar; y++) {
+
+            for (int x = 0; x < 128; x++) {
+
+                int a = x;
+                int b = y;
+
+                for (int r = 0; r < ROTATE; r++) {
+
+                    int z = a;
+                    a = 127 - b;
+                    b = z;
+                }
+
+                fb[b][a/8] ^= 1U << (a%8);
+            }
+        }
+
+    } else if (page == 0) {
+
+        /* Original ride dashboard */
+
+        draw(0, ui_alt, ui_temp, ui_pct);
+
+    } else if (page <= 2) {
+
+        /* Original diagnostic screens */
+
+        bench_page();
+
+    } else {
+
+        label(64, 5, 2, titles[page]);
+
+        rect(0, 24, 128, 2);
+
+        if (page == 3) {
+
+            /* Heart rate page */
+
+            int hr = get_heart_rate();
+
+            if (hr > 0) {
+
+                snprintk(s, sizeof(s),
+                         "%d", hr);
+
+            } else {
+
+                strcpy(s, "--");
+            }
+
+            label(64, 38, 5, s);
+
+            label(64, 83, 2, "BPM");
+
+            label(64, 110, 1,
+                atomic_get(&hr_connected)
+                ? "BLE LINK" : "SCAN");
+
+        } else if (page == 4) {
+
+            /* Sensor page */
+
+            snprintk(s, sizeof(s),
+                     "%s C", ui_temp);
+
+            label(64, 33, 2, s);
+
+            snprintk(s, sizeof(s),
+                     "ALT %s M", ui_alt);
+
+            label(64, 56, 1, s);
+
+            for (int i = 0; i < 3; i++) {
+
+                if (accel_ok) {
+
+                    snprintk(s, sizeof(s),
+                             "%d MG", xyz[i]);
+
+                } else {
+
+                    strcpy(s, "--");
+                }
+
+                label(64, 75 + 16*i, 1, s);
+            }
+
+        } else if (page == 5) {
+
+            /* Battery page */
+
+            if (ui_pct >= 0) {
+
+                snprintk(s, sizeof(s),
+                         "%d%%", ui_pct);
+
+            } else {
+
+                strcpy(s, "--");
+            }
+
+            label(64, 42, 4, s);
+
+            if (ui_pct >= 0) {
+
+                snprintk(s, sizeof(s),
+                         "%d MV", ui_mv);
+            }
+
+            label(64, 90, 2, s);
+
+        } else {
+
+            /* Future navigation page */
+
+            label(64, 48, 2, "NO MAP");
+
+            label(64, 85, 1, "BACK TO RIDE");
+        }
+    }
+
+    flush_lcd();
+}
+
 static void live(int bmp_status)
 {
     char alt[12] = "--";
@@ -1992,6 +2237,7 @@ static void live(int bmp_status)
         unsigned int soc =
             sys_get_be16(b + 2) * 100U / 256U;
 
+        ui_mv = mv;
         pct = (soc + 50) / 100;
 
         if (pct > 100) {
@@ -2009,23 +2255,14 @@ static void live(int bmp_status)
         printk("Gauge error %d\n", rc);
     }
 
-    /* Render dashboard */
+    strcpy(ui_alt, alt);
+    strcpy(ui_temp, temp);
 
-    if (page == 0) {
+    ui_pct = pct;
 
-		draw((unsigned int)(k_uptime_get() / 1000),
-			alt,
-			temp,
-			pct);
+    render_ui();
 
-	} else {
-
-		bench_page();
-	}
-
-    /* Send updated rows to LCD */
-
-    flush_lcd();
+    
 }
 
 /* ==========================================
@@ -2035,8 +2272,8 @@ static void live(int bmp_status)
 int main(void)
 {
     printk("\n================================\n");
-    printk("  BIKE COMPUTER v0.7.0\n");
-    printk("  Bluetooth Integration\n");
+    printk("  BIKE COMPUTER v0.8.0\n");
+    printk("  Interactive Dashboard\n");
     printk("================================\n");
 
     if (!device_is_ready(bus)) {
@@ -2112,14 +2349,17 @@ int main(void)
 
         live(p);
 
-        /* Button polling */
+        
+        int64_t until = k_uptime_get() + 1000;
 
-        for (int i = 0; i < 100; i++) {
+        while (k_uptime_get() < until) {
 
             k_msleep(10);
 
-            if (buttons()) {
-                break;
+            if (buttons() ||
+                (menu && bar != 15*pick)) {
+
+                render_ui();
             }
         }
     }
