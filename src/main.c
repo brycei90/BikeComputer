@@ -1,3 +1,5 @@
+#include <zephyr/sys/poweroff.h>
+#include <hal/nrf_power.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/i2c.h>
@@ -601,6 +603,8 @@ static unsigned int gps_messages = 0;
  * GPS UART INTERRUPT
  * ========================================== */
 
+static atomic_t gps_rx_bytes;
+
 static void gps_callback(const struct device *dev,
                          void *user_data)
 {
@@ -617,6 +621,8 @@ static void gps_callback(const struct device *dev,
     }
 
     while (uart_fifo_read(dev, &c, 1) == 1) {
+
+        atomic_inc(&gps_rx_bytes);
 
         /* Start of a new NMEA sentence */
 
@@ -679,6 +685,12 @@ static int gps_init(void)
     }
 
     uart_irq_rx_enable(gps_uart);
+
+    /* Wake GPS if previously in software standby */
+
+    uart_poll_out(gps_uart, 0xFF);
+
+    k_msleep(100);
 
     printk("GPS UART initialized at 9600 baud\n");
 
@@ -1238,7 +1250,7 @@ static uint8_t prev[128][16];
  * ========================================== */
 
 static const char chars[] =
-    "0123456789GPSKMH ALTEC-./%:NYFBDIORUV";
+    "0123456789GPSKMH ALTEC-./%:NYFBDIORUVW";
 
 static const uint8_t font[][5] = {
 
@@ -1286,7 +1298,8 @@ static const uint8_t font[][5] = {
     {62,65,65,65,62},   // O
     {127,9,25,41,70},   // R
     {63,64,64,64,63},   // U
-    {31,32,64,32,31}    // V
+    {31,32,64,32,31},
+    {127,32,24,32,127}    // V
 };
 
 /* ==========================================
@@ -2192,6 +2205,16 @@ static void bench_init(void)
 
     k_msleep(2);
 
+    /* Release flash from deep power-down */
+
+    nrf_gpio_pin_clear(FLASH_CS_PIN);
+
+    flash_byte(0xAB);
+
+    nrf_gpio_pin_set(FLASH_CS_PIN);
+
+    k_msleep(2);
+
     /* Read JEDEC identification */
 
     flash_id = 0;
@@ -2679,10 +2702,380 @@ static void live(int bmp_status)
  * MAIN APPLICATION
  * ========================================== */
 
+
+/* ==========================================
+ * POWER MANAGEMENT V0.9.1
+ * ========================================== */
+
+#define POWER_KEY NRF_GPIO_PIN_MAP(1, 2)
+
+static int64_t power_pressed_at = -1;
+
+static void power_screen(const char *title,
+                         const char *line1,
+                         const char *line2)
+{
+    memset(fb, 0xFF, sizeof(fb));
+
+    label(64, 15, 2, title);
+
+    rect(0, 39, 128, 2);
+
+    label(64, 60, 1, line1);
+
+    label(64, 85, 1, line2);
+
+    flush_lcd();
+}
+
+/* ==========================================
+ * GPS SOFTWARE STANDBY
+ * ========================================== */
+
+static int gps_standby(void)
+{
+    if (!device_is_ready(gps_uart)) {
+        return -1;
+    }
+
+    /*
+     * UBX-RXM-PMREQ
+     * Duration = indefinite
+     * Backup and force flags
+     * Wake using UART RX pin
+     */
+
+    static const uint8_t command[] = {
+
+        0xB5, 0x62,
+        0x02, 0x41,
+        0x10, 0x00,
+
+        0x00, 0x00, 0x00, 0x00,
+
+        0x00, 0x00, 0x00, 0x00,
+
+        0x06, 0x00, 0x00, 0x00,
+
+        0x08, 0x00, 0x00, 0x00,
+
+        0x61, 0x6B
+    };
+
+    printk("Requesting GPS standby\n");
+
+    for (size_t i = 0;
+         i < sizeof(command); i++) {
+
+        uart_poll_out(gps_uart, command[i]);
+    }
+
+    /* Allow any pending messages to finish */
+
+    k_msleep(500);
+
+    atomic_val_t before =
+        atomic_get(&gps_rx_bytes);
+
+    k_msleep(1600);
+
+    atomic_val_t after =
+        atomic_get(&gps_rx_bytes);
+
+    if (before != after) {
+
+        printk("GPS still transmitting\n");
+
+        return -1;
+    }
+
+    printk("GPS UART quiet\n");
+
+    return 0;
+}
+
+/* ==========================================
+ * LCD SHUTDOWN
+ * ========================================== */
+
+static void display_standby(void)
+{
+    /* Clear the visible image */
+
+    memset(fb, 0xFF, sizeof(fb));
+
+    flush_lcd();
+
+    k_msleep(50);
+
+    /* Disable display before stopping inversion */
+
+    nrf_gpio_pin_clear(DISP_PIN);
+
+    k_msleep(50);
+
+    k_timer_stop(&lcd_timer);
+
+    nrf_gpio_pin_clear(COM_PIN);
+    nrf_gpio_pin_clear(CLK_PIN);
+    nrf_gpio_pin_clear(SI_PIN);
+    nrf_gpio_pin_clear(CS_PIN);
+}
+
+/* ==========================================
+ * EXTERNAL FLASH SHUTDOWN
+ * ========================================== */
+
+static void flash_standby(void)
+{
+    nrf_gpio_pin_clear(FLASH_CS_PIN);
+
+    flash_byte(0xB9);
+
+    nrf_gpio_pin_set(FLASH_CS_PIN);
+
+    k_msleep(2);
+
+    printk("Flash deep power-down requested\n");
+}
+
+/* ==========================================
+ * SYSTEM OFF
+ * ========================================== */
+
+static void bike_power_off(void)
+{
+    printk("\n--- SYSTEM SHUTDOWN ---\n");
+
+    power_screen("SLEEP",
+                 "GPS STANDBY",
+                 "PLEASE WAIT");
+
+    if (gps_standby() != 0) {
+
+        power_screen("GPS",
+                     "STANDBY FAIL",
+                     "BACK TO RIDE");
+
+        k_msleep(2000);
+
+        uart_poll_out(gps_uart, 0xFF);
+
+        render_ui();
+
+        return;
+    }
+
+    /* BMA400 sleep mode */
+
+    int accel_rc =
+        i2c_reg_write_byte(
+            bus, BMA, 0x19, 0x00
+        );
+
+    /* BMP581 standby */
+
+    int bmp_rc =
+        i2c_reg_write_byte(
+            bus, BMP, 0x37, 0xE0
+        );
+
+    printk("BMA400 sleep result: %d\n",
+           accel_rc);
+
+    printk("BMP581 standby result: %d\n",
+           bmp_rc);
+
+    if (accel_rc || bmp_rc) {
+
+        printk("Sensor shutdown failed\n");
+
+        setup(BMA);
+        setup(BMP);
+
+        uart_poll_out(gps_uart, 0xFF);
+
+        power_screen("FAIL",
+                     "SENSOR ERROR",
+                     "BACK TO RIDE");
+
+        k_msleep(2000);
+
+        render_ui();
+
+        return;
+    }
+
+    flash_standby();
+
+    /* Stop scanning if active */
+
+    bt_le_scan_stop();
+
+    power_screen("SLEEP",
+                 "SYSTEM OFF",
+                 "BACK TO BOOT");
+
+    k_msleep(800);
+
+    uart_irq_rx_disable(gps_uart);
+
+    display_standby();
+
+    /* Keep GPS UART TX idle-high */
+
+    nrf_gpio_pin_set(NRF_GPIO_PIN_MAP(0, 6));
+
+    nrf_gpio_cfg_output(
+        NRF_GPIO_PIN_MAP(0, 6)
+    );
+
+    /* Release BACK before arming wake-up */
+
+    while (!nrf_gpio_pin_read(POWER_KEY)) {
+
+        k_msleep(10);
+    }
+
+    k_msleep(100);
+
+    /* Active-low button wake-up */
+
+    nrf_gpio_cfg_sense_input(
+        POWER_KEY,
+        NRF_GPIO_PIN_PULLUP,
+        NRF_GPIO_PIN_SENSE_LOW
+    );
+
+    printk("Entering SYSTEM OFF\n");
+
+    k_msleep(100);
+
+    sys_poweroff();
+}
+
+/* ==========================================
+ * SHUTDOWN CONFIRMATION
+ * ========================================== */
+
+static void power_prompt(void)
+{
+    if (ride.state != READY) {
+
+        power_screen("RIDE",
+                     "RIDE IN RAM",
+                     "SLEEP BLOCKED");
+
+        k_msleep(1800);
+
+        render_ui();
+
+        return;
+    }
+
+    power_screen("SLEEP",
+                 "SELECT - YES",
+                 "BACK - CANCEL");
+
+    /* Wait for buttons to be released */
+
+    while (!nrf_gpio_pin_read(keys[5]) ||
+           !nrf_gpio_pin_read(keys[4])) {
+
+        k_msleep(10);
+    }
+
+    k_msleep(100);
+
+    int64_t timeout =
+        k_uptime_get() + 10000;
+
+    while (k_uptime_get() < timeout) {
+
+        if (!nrf_gpio_pin_read(keys[4])) {
+
+            k_msleep(40);
+
+            if (!nrf_gpio_pin_read(keys[4])) {
+
+                while (!nrf_gpio_pin_read(keys[4])) {
+                    k_msleep(10);
+                }
+
+                bike_power_off();
+
+                return;
+            }
+        }
+
+        if (!nrf_gpio_pin_read(keys[5])) {
+
+            k_msleep(40);
+
+            if (!nrf_gpio_pin_read(keys[5])) {
+
+                while (!nrf_gpio_pin_read(keys[5])) {
+                    k_msleep(10);
+                }
+
+                break;
+            }
+        }
+
+        k_msleep(10);
+    }
+
+    render_ui();
+}
+
+/* ==========================================
+ * LONG PRESS DETECTION
+ * ========================================== */
+
+static void check_power_button(void)
+{
+    if (!nrf_gpio_pin_read(POWER_KEY)) {
+
+        if (power_pressed_at < 0) {
+
+            power_pressed_at = k_uptime_get();
+        }
+
+        if (k_uptime_get() -
+            power_pressed_at >= 3000) {
+
+            power_prompt();
+
+            power_pressed_at = -1;
+        }
+
+    } else {
+
+        power_pressed_at = -1;
+    }
+}
+
 int main(void)
 {
+    uint32_t reset_reason =
+        NRF_POWER->RESETREAS;
+
+    bool woke_from_off =
+        (reset_reason &
+         POWER_RESETREAS_OFF_Msk) != 0;
+
+    NRF_POWER->RESETREAS = reset_reason;
+
+    printk("Reset reason: 0x%08X\n",
+           reset_reason);
+
+    if (woke_from_off) {
+
+        printk("WAKE FROM SYSTEM OFF\n");
+    }
+
     printk("\n================================\n");
-    printk("  BIKE COMPUTER v0.9.0\n");
+    printk("  BIKE COMPUTER v0.9.1\n");
     printk("  Interactive Dashboard\n");
     printk("================================\n");
 
@@ -2711,6 +3104,23 @@ int main(void)
     /* LCD */
 
     lcd_init();
+
+    if (woke_from_off) {
+
+        power_screen("ONLINE",
+                     "SYSTEM WAKE",
+                     "PASS");
+
+        k_msleep(1500);
+
+    } else {
+
+        power_screen("ONLINE",
+                     "BIKE COMPUTER",
+                     "V0.9.1");
+
+        k_msleep(1000);
+    }
 
     k_msleep(500);
 
@@ -2767,6 +3177,8 @@ int main(void)
         while (k_uptime_get() < until) {
 
             k_msleep(10);
+
+            check_power_button();
 
             if (buttons() ||
                 (menu && bar != 15*pick)) {
